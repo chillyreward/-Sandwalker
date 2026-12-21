@@ -11,10 +11,39 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --all-targets
+        run: cargo build --workspace --all-targets
       - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test (headless Chrome is preinstalled on ubuntu-latest)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test on Chrome (preinstalled on ubuntu-latest)
         env:
           CHROME: google-chrome
-        run: cargo test -- --test-threads=3
+          SANDWALKER_REQUIRE_BROWSER: "1"
+        run: cargo test --workspace -- --test-threads=3
+      - name: Keep failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandwalker-traces
+          path: target/sandwalker-traces
+          if-no-files-found: ignore
+
+  # Firefox is driven over WebDriver BiDi. That backend is newer than the Chrome one and was written
+  # without a Firefox to hand, so this job reports on its own and does not block the main check.
+  firefox:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Firefox version
+        run: firefox --version
+      - name: Live Firefox tests
+        env:
+          FIREFOX: firefox
+        run: cargo test --test phase4 --test phase4_firefox -- --test-threads=2 --nocapture
+      - name: Whole suite on Firefox through the runner
+        env:
+          FIREFOX: firefox
+          SANDWALKER_BROWSER: firefox
+        run: cargo test --test phase3 macro_test -- --test-threads=2

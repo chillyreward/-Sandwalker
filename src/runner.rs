@@ -1,14 +1,15 @@
 //! The test runner behind `#[sandwalker::test]`.
 //!
-//! * One Chrome per test process, shared by every test (started on first use, killed at exit).
+//! * One browser per test process, shared by every test (started on first use, killed at exit).
 //! * Each test gets its own isolated context and page, so tests can run in parallel (`cargo test` already
 //!   does that with threads; `-- --test-threads=N` sets the number of workers).
 //! * On failure (an `Err` or a panic) a trace folder is written: `trace.html`, `trace.json`, `screenshot.png`, `page.html`.
 //! * Optional retries for flaky tests, a default timeout, and a switch to keep traces for passing tests too.
 //!
 //! Environment: `CHROME` (binary), `SANDWALKER_RETRIES`, `SANDWALKER_TIMEOUT_MS`, `SANDWALKER_TRACE_DIR`,
-//! `SANDWALKER_TRACE=always`, `SANDWALKER_REQUIRE_BROWSER=1` (fail instead of skipping when there is no Chrome).
-use crate::{Browser, Page, Result, asynch, trace};
+//! `SANDWALKER_TRACE=always`, `SANDWALKER_REQUIRE_BROWSER=1` (fail instead of skipping when there is no browser),
+//! `SANDWALKER_BROWSER=firefox` (run the whole suite on Firefox; binary from `FIREFOX` or `firefox` on PATH).
+use crate::{Browser, Engine, Page, Result, asynch, trace};
 use std::any::Any;
 use std::fmt;
 use std::future::Future;
@@ -98,12 +99,12 @@ where F: Fn(asynch::Page) -> Fut, Fut: Future<Output = Result<()>> {
 
 fn drive(name: &str, opts: &Options, body: &dyn Fn(Arc<Page>) -> std::thread::Result<Result<()>>) -> std::result::Result<(), Failure> {
     let fail = |m: String| Failure { message: m, attempts: 0, trace: None };
-    let Some(exe) = find_chrome() else {
-        if opts.require_browser { return Err(fail("no Chrome found (set CHROME)".into())); }
-        eprintln!("skipped {name}: no Chrome found (set CHROME)");
+    let Some((engine, exe)) = find_browser() else {
+        if opts.require_browser { return Err(fail("no browser found (set CHROME, or SANDWALKER_BROWSER=firefox and FIREFOX)".into())); }
+        eprintln!("skipped {name}: no browser found (set CHROME, or SANDWALKER_BROWSER=firefox and FIREFOX)");
         return Ok(());
     };
-    let browser = shared(&exe).map_err(|e| fail(format!("could not start Chrome: {e}")))?;
+    let browser = shared(engine, &exe).map_err(|e| fail(format!("could not start the browser: {e}")))?;
     let (mut last, mut trace) = (String::new(), None);
     for attempt in 0..=opts.retries {
         let ctx = browser.new_context().map_err(|e| fail(format!("could not create a context: {e}")))?;
@@ -135,11 +136,16 @@ fn panic_text(p: &(dyn Any + Send)) -> String {
     else { "test panicked".into() }
 }
 
-fn find_chrome() -> Option<String> {
-    if let Ok(p) = std::env::var("CHROME") { return Some(p); }
-    ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].into_iter()
-        .find(|n| std::process::Command::new(n).arg("--version").output().is_ok())
-        .map(String::from)
+/// Pick the engine and binary: `SANDWALKER_BROWSER=firefox` selects Firefox (`FIREFOX` or `firefox` on PATH),
+/// anything else Chrome (`CHROME`, or the first of google-chrome, chromium, ... on PATH).
+fn find_browser() -> Option<(Engine, String)> {
+    let on_path = |names: &[&str]| names.iter().find(|n| std::process::Command::new(n).arg("--version").output().is_ok()).map(|n| n.to_string());
+    if std::env::var("SANDWALKER_BROWSER").map(|v| v.eq_ignore_ascii_case("firefox")).unwrap_or(false) {
+        let exe = std::env::var("FIREFOX").ok().or_else(|| on_path(&["firefox"]))?;
+        return Some((Engine::Firefox, exe));
+    }
+    let exe = std::env::var("CHROME").ok().or_else(|| on_path(&["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]))?;
+    Some((Engine::Chrome, exe))
 }
 
 static SHARED: Mutex<Option<Browser>> = Mutex::new(None);
@@ -152,8 +158,8 @@ extern "C" fn shutdown_shared_browser() {
     if let Ok(mut g) = SHARED.lock() { g.take(); }
 }
 
-/// The one Chrome every test in this process shares. Started on first use, killed when the process exits.
-fn shared(exe: &str) -> Result<Browser> {
+/// The one browser every test in this process shares. Started on first use, killed when the process exits.
+fn shared(engine: Engine, exe: &str) -> Result<Browser> {
     let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(b) = g.as_ref()
         && !b.inner.conn.is_closed()
@@ -161,7 +167,7 @@ fn shared(exe: &str) -> Result<Browser> {
         return Ok(b.clone());
     }
     let first = g.is_none();
-    let b = Browser::launch(exe)?;
+    let b = Browser::launch_engine(engine, exe)?;
     if first {
         // SAFETY: `atexit` is the C library's registration function; the callback is a plain extern "C" fn.
         unsafe { atexit(shutdown_shared_browser); }

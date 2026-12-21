@@ -4,7 +4,7 @@
 //! caller waiting on a channel, or an async caller awaiting a oneshot). Events (console, network,
 //! uncaught errors) are filed into a per-session log that pages read from. Because the socket is no
 //! longer owned by the caller, many pages, on many threads or tasks, can share one browser.
-use crate::Result;
+use crate::{Result, bidi};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,7 +41,47 @@ pub(crate) struct PageLog {
     pub network: Mutex<Vec<NetworkEntry>>,
 }
 
+/// What a protocol event means for a page's log. Both protocols (CDP and WebDriver BiDi) map into this.
+pub(crate) enum LogEvent {
+    Console(ConsoleMessage),
+    PageError(String),
+    Request(NetworkEntry),
+    Response { id: String, status: Option<u16>, mime: Option<String> },
+    Failed { id: String, error: String },
+}
+
+impl PageLog {
+    pub(crate) fn apply(&self, ev: LogEvent) {
+        match ev {
+            LogEvent::Console(m) => self.console.lock().unwrap().push(m),
+            LogEvent::PageError(e) => self.errors.lock().unwrap().push(e),
+            LogEvent::Request(r) => self.network.lock().unwrap().push(r),
+            LogEvent::Response { id, status, mime } => {
+                if let Some(e) = self.network.lock().unwrap().iter_mut().rev().find(|e| e.id == id) {
+                    e.status = status;
+                    e.mime = mime;
+                }
+            }
+            LogEvent::Failed { id, error } => {
+                if let Some(e) = self.network.lock().unwrap().iter_mut().rev().find(|e| e.id == id) {
+                    e.failed = Some(error);
+                }
+            }
+        }
+    }
+}
+
+/// Which wire protocol this connection speaks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proto {
+    /// Chrome DevTools Protocol (Chrome, Chromium, Edge).
+    Cdp,
+    /// WebDriver BiDi (Firefox). Page and locator code stays CDP-shaped; [`bidi::translate`] converts each command.
+    Bidi,
+}
+
 pub(crate) struct Connection {
+    proto: Proto,
     tx: mpsc::Sender<String>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, Reply>>>,
@@ -51,7 +91,33 @@ pub(crate) struct Connection {
 
 impl Connection {
     pub(crate) fn connect(ws_url: &str) -> Result<Connection> {
+        let (ws, _) = tungstenite::connect(ws_url)?;
+        Self::start(ws, Proto::Cdp, 0)
+    }
+
+    /// Connect to a WebDriver BiDi endpoint (Firefox): open a session and subscribe to the events pages need.
+    pub(crate) fn connect_bidi(ws_url: &str) -> Result<Connection> {
         let (mut ws, _) = tungstenite::connect(ws_url)?;
+        let steps = [
+            (1u64, "session.new", json!({ "capabilities": {} })),
+            (2, "session.subscribe", json!({ "events": ["log.entryAdded", "network.beforeRequestSent", "network.responseCompleted", "network.fetchError"] })),
+        ];
+        for (id, method, params) in steps {
+            ws.send(Message::Text(json!({ "id": id, "method": method, "params": params }).to_string()))?;
+            loop {
+                if let Message::Text(t) = ws.read()? {
+                    let v: Value = serde_json::from_str(&t)?;
+                    if v["id"].as_u64() == Some(id) {
+                        if v["type"] == "error" { return Err(format!("BiDi {method} failed: {}", v["message"]).into()); }
+                        break;
+                    }
+                }
+            }
+        }
+        Self::start(ws, Proto::Bidi, 2)
+    }
+
+    fn start(mut ws: Ws, proto: Proto, first_id: u64) -> Result<Connection> {
         if let MaybeTlsStream::Plain(s) = ws.get_mut() {
             s.set_read_timeout(Some(Duration::from_millis(5)))?;
         }
@@ -60,12 +126,24 @@ impl Connection {
         let logs: Arc<Mutex<HashMap<String, Arc<PageLog>>>> = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (p, l, c) = (pending.clone(), logs.clone(), closed.clone());
-        std::thread::spawn(move || io_loop(ws, rx, p, l, c));
-        Ok(Connection { tx, next_id: AtomicU64::new(0), pending, logs, closed })
+        std::thread::spawn(move || io_loop(ws, rx, p, l, c, proto));
+        Ok(Connection { proto, tx, next_id: AtomicU64::new(first_id), pending, logs, closed })
     }
 
     /// Queue a command; `reply` runs on the IO thread when the answer (or a failure) arrives.
     pub(crate) fn submit(&self, method: &str, params: Value, session: Option<&str>, reply: Reply) {
+        match self.proto {
+            Proto::Cdp => self.submit_raw(method, params, session, reply),
+            Proto::Bidi => match bidi::translate(method, &params, session) {
+                bidi::Translated::Now(r) => reply(r),
+                bidi::Translated::Send { method, params, map } => {
+                    self.submit_raw(&method, params, None, Box::new(move |r| reply(map(r))));
+                }
+            },
+        }
+    }
+
+    fn submit_raw(&self, method: &str, params: Value, session: Option<&str>, reply: Reply) {
         if self.closed.load(Ordering::SeqCst) {
             reply(Err("browser connection closed".into()));
             return;
@@ -127,6 +205,7 @@ fn io_loop(
     pending: Arc<Mutex<HashMap<u64, Reply>>>,
     logs: Arc<Mutex<HashMap<String, Arc<PageLog>>>>,
     closed: Arc<AtomicBool>,
+    proto: Proto,
 ) {
     let fail_all = |pending: &Arc<Mutex<HashMap<u64, Reply>>>| {
         closed.store(true, Ordering::SeqCst);
@@ -144,7 +223,7 @@ fn io_loop(
             }
         }
         match ws.read() {
-            Ok(Message::Text(t)) => dispatch(&t, &pending, &logs),
+            Ok(Message::Text(t)) => dispatch(&t, &pending, &logs, proto),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => { fail_all(&pending); return; }
@@ -152,23 +231,37 @@ fn io_loop(
     }
 }
 
-fn dispatch(text: &str, pending: &Mutex<HashMap<u64, Reply>>, logs: &Mutex<HashMap<String, Arc<PageLog>>>) {
+fn dispatch(text: &str, pending: &Mutex<HashMap<u64, Reply>>, logs: &Mutex<HashMap<String, Arc<PageLog>>>, proto: Proto) {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
     if let Some(id) = v["id"].as_u64() {
         let reply = pending.lock().unwrap().remove(&id);
         if let Some(r) = reply {
-            match v.get("error") {
-                Some(e) => r(Err(format!("CDP error: {e}"))),
-                None => r(Ok(v["result"].clone())),
+            match (proto, v.get("error")) {
+                (Proto::Cdp, Some(e)) => r(Err(format!("CDP error: {e}"))),
+                (Proto::Cdp, None) => r(Ok(v["result"].clone())),
+                (Proto::Bidi, _) if v["type"] == "error" => r(Err(format!("BiDi error: {}: {}", v["error"].as_str().unwrap_or("error"), v["message"].as_str().unwrap_or("")))),
+                (Proto::Bidi, _) => r(Ok(v["result"].clone())),
             }
         }
         return;
     }
-    let (Some(method), Some(session)) = (v["method"].as_str(), v["sessionId"].as_str()) else { return };
-    let log = logs.lock().unwrap().get(session).cloned();
-    let Some(log) = log else { return };
-    let p = &v["params"];
-    match method {
+    let Some(method) = v["method"].as_str() else { return };
+    let (context, event) = match proto {
+        Proto::Cdp => match (v["sessionId"].as_str(), cdp_event(method, &v["params"])) {
+            (Some(s), Some(e)) => (s.to_string(), e),
+            _ => return,
+        },
+        Proto::Bidi => match bidi::event(method, &v["params"]) {
+            Some(x) => x,
+            None => return,
+        },
+    };
+    let log = logs.lock().unwrap().get(&context).cloned();
+    if let Some(log) = log { log.apply(event); }
+}
+
+fn cdp_event(method: &str, p: &Value) -> Option<LogEvent> {
+    Some(match method {
         "Runtime.consoleAPICalled" => {
             let text = p["args"].as_array().map(|a| {
                 a.iter().map(|x| match &x["value"] {
@@ -177,34 +270,27 @@ fn dispatch(text: &str, pending: &Mutex<HashMap<u64, Reply>>, logs: &Mutex<HashM
                     other => other.to_string(),
                 }).collect::<Vec<_>>().join(" ")
             }).unwrap_or_default();
-            log.console.lock().unwrap().push(ConsoleMessage { kind: p["type"].as_str().unwrap_or("log").to_string(), text });
+            LogEvent::Console(ConsoleMessage { kind: p["type"].as_str().unwrap_or("log").to_string(), text })
         }
         "Runtime.exceptionThrown" => {
             let d = &p["exceptionDetails"];
-            let msg = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("uncaught exception");
-            log.errors.lock().unwrap().push(msg.to_string());
+            LogEvent::PageError(d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("uncaught exception").to_string())
         }
-        "Network.requestWillBeSent" => {
-            log.network.lock().unwrap().push(NetworkEntry {
-                id: p["requestId"].as_str().unwrap_or("").to_string(),
-                method: p["request"]["method"].as_str().unwrap_or("").to_string(),
-                url: p["request"]["url"].as_str().unwrap_or("").to_string(),
-                status: None, mime: None, failed: None,
-            });
-        }
-        "Network.responseReceived" => {
-            let id = p["requestId"].as_str().unwrap_or("");
-            if let Some(e) = log.network.lock().unwrap().iter_mut().rev().find(|e| e.id == id) {
-                e.status = p["response"]["status"].as_u64().map(|s| s as u16);
-                e.mime = p["response"]["mimeType"].as_str().map(String::from);
-            }
-        }
-        "Network.loadingFailed" => {
-            let id = p["requestId"].as_str().unwrap_or("");
-            if let Some(e) = log.network.lock().unwrap().iter_mut().rev().find(|e| e.id == id) {
-                e.failed = Some(p["errorText"].as_str().unwrap_or("failed").to_string());
-            }
-        }
-        _ => {}
-    }
+        "Network.requestWillBeSent" => LogEvent::Request(NetworkEntry {
+            id: p["requestId"].as_str().unwrap_or("").to_string(),
+            method: p["request"]["method"].as_str().unwrap_or("").to_string(),
+            url: p["request"]["url"].as_str().unwrap_or("").to_string(),
+            status: None, mime: None, failed: None,
+        }),
+        "Network.responseReceived" => LogEvent::Response {
+            id: p["requestId"].as_str().unwrap_or("").to_string(),
+            status: p["response"]["status"].as_u64().map(|s| s as u16),
+            mime: p["response"]["mimeType"].as_str().map(String::from),
+        },
+        "Network.loadingFailed" => LogEvent::Failed {
+            id: p["requestId"].as_str().unwrap_or("").to_string(),
+            error: p["errorText"].as_str().unwrap_or("failed").to_string(),
+        },
+        _ => return None,
+    })
 }

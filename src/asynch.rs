@@ -33,6 +33,20 @@ impl Browser {
         Ok(Browser(b))
     }
 
+    /// Launch headless Firefox (WebDriver BiDi) without blocking the async runtime.
+    pub async fn launch_firefox(exe: &str) -> Result<Browser> {
+        let exe = exe.to_string();
+        let b = tokio::task::spawn_blocking(move || crate::Browser::launch_firefox(&exe)).await.map_err(|e| e.to_string())??;
+        Ok(Browser(b))
+    }
+
+    /// Attach to a WebDriver BiDi endpoint that is already running.
+    pub async fn connect_firefox(ws_url: &str) -> Result<Browser> {
+        let url = ws_url.to_string();
+        let b = tokio::task::spawn_blocking(move || crate::Browser::connect_firefox(&url)).await.map_err(|e| e.to_string())??;
+        Ok(Browser(b))
+    }
+
     pub fn blocking(&self) -> &crate::Browser { &self.0 }
 
     pub async fn new_page(&self) -> Result<Page> { self.page_in(None).await }

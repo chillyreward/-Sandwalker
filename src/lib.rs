@@ -4,6 +4,7 @@
 //! * Phase 1: locators with auto-waiting actions (click, fill, press, text, visibility), retrying expectations.
 //! * Phase 2: one shared connection (many pages and isolated contexts, usable from many threads), console and
 //!   network events, more selectors and actions, and an async API in [`asynch`].
+mod bidi;
 mod conn;
 mod keys;
 mod locator;
@@ -28,17 +29,34 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 pub(crate) struct BrowserInner {
     pub(crate) conn: Connection,
-    child: Mutex<Child>,
-    profile: std::path::PathBuf,
+    /// `None` when attached to a browser somebody else started.
+    child: Mutex<Option<Child>>,
+    profile: Option<std::path::PathBuf>,
+}
+
+/// Which browser engine to drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// Chrome, Chromium or Edge, over the Chrome DevTools Protocol.
+    Chrome,
+    /// Firefox, over WebDriver BiDi.
+    Firefox,
 }
 
 impl Drop for BrowserInner {
     fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() { let _ = c.kill(); let _ = c.wait(); }
-        // Chrome's helper processes can still be writing for a moment, so retry the cleanup briefly.
-        for _ in 0..10 {
-            if std::fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() { break; }
-            std::thread::sleep(Duration::from_millis(50));
+        if let Ok(mut c) = self.child.lock()
+            && let Some(c) = c.as_mut()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        // The browser's helper processes can still be writing for a moment, so retry the cleanup briefly.
+        if let Some(profile) = &self.profile {
+            for _ in 0..10 {
+                if std::fs::remove_dir_all(profile).is_ok() || !profile.exists() { break; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
@@ -78,6 +96,21 @@ pub struct Context {
 
 static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 
+/// Quiet, offline defaults for the throwaway Firefox profile.
+const FIREFOX_PREFS: &str = r#"user_pref("remote.active-protocols", 1);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("datareporting.healthreport.uploadEnabled", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.page", 0);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.newtabpage.enabled", false);
+user_pref("app.update.auto", false);
+user_pref("app.update.enabled", false);
+user_pref("extensions.autoDisableScopes", 14);
+user_pref("network.captive-portal-service.enabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+"#;
+
 impl Browser {
     /// Launch headless Chrome. `exe` is the path to a Chrome/Chromium binary.
     /// Each launch gets its own profile and an OS-chosen debugging port, so launches can run in parallel.
@@ -113,7 +146,49 @@ impl Browser {
                 return Err(e);
             }
         };
-        Ok(Browser { inner: Arc::new(BrowserInner { conn, child: Mutex::new(child), profile }) })
+        Ok(Browser { inner: Arc::new(BrowserInner { conn, child: Mutex::new(Some(child)), profile: Some(profile) }) })
+    }
+
+    /// Launch the engine you ask for. `exe` is the path to its binary.
+    pub fn launch_engine(engine: Engine, exe: &str) -> Result<Browser> {
+        match engine {
+            Engine::Chrome => Browser::launch(exe),
+            Engine::Firefox => Browser::launch_firefox(exe),
+        }
+    }
+
+    /// Launch headless Firefox with a throwaway profile and drive it over WebDriver BiDi.
+    pub fn launch_firefox(exe: &str) -> Result<Browser> {
+        let n = LAUNCHES.fetch_add(1, Ordering::SeqCst);
+        let profile = std::env::temp_dir().join(format!("sandwalker-ff-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&profile)?;
+        std::fs::write(profile.join("user.js"), FIREFOX_PREFS)?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let mut child = Command::new(exe)
+            .args(["--headless", "--no-remote", "--profile", &profile.display().to_string(), "--remote-debugging-port", &port.to_string(), "about:blank"])
+            .env("MOZ_HEADLESS", "1")
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let url = format!("ws://127.0.0.1:{port}/session");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let conn = loop {
+            match Connection::connect_bidi(&url) {
+                Ok(c) => break c,
+                Err(e) if Instant::now() > deadline => {
+                    let _ = child.kill(); let _ = child.wait();
+                    let _ = std::fs::remove_dir_all(&profile);
+                    return Err(format!("Firefox did not accept a WebDriver BiDi session in time: {e}").into());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            }
+        };
+        Ok(Browser { inner: Arc::new(BrowserInner { conn, child: Mutex::new(Some(child)), profile: Some(profile) }) })
+    }
+
+    /// Attach to a WebDriver BiDi endpoint that is already running, e.g. `ws://127.0.0.1:9222/session`.
+    /// The browser is left running when this handle is dropped.
+    pub fn connect_firefox(ws_url: &str) -> Result<Browser> {
+        let conn = Connection::connect_bidi(ws_url)?;
+        Ok(Browser { inner: Arc::new(BrowserInner { conn, child: Mutex::new(None), profile: None }) })
     }
 
     pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value> {
