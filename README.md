@@ -23,24 +23,25 @@ fn main() -> Result<()> {
 
 Run the demo binary: `CHROME=/usr/bin/google-chrome cargo run -- "https://example.com" shot.png`
 
-## What works (phase 0 and 1)
+## What works (phases 0 to 2)
 
 | Area | API |
 |---|---|
-| Browser | `Browser::launch(exe)`, `new_page()`, closes on drop. Launches get their own profile and OS-chosen port, so they can run in parallel. |
+| Browser | `Browser::launch(exe)`, `new_page()`, `new_context()` (isolated cookies and storage). `Browser` is cheap to clone and shared across threads; Chrome exits when the last clone, page and context are dropped. Launches get their own profile and OS-chosen port. |
 | Navigation | `page.goto(url)`, `page.title()`, `page.evaluate(js)`, `page.screenshot(path)` |
-| Selectors | CSS (`"#id .class"`, or `css=...`) and `text=...` (case-insensitive match on an element's own text) |
+| Selectors | CSS (`"#id .class"`, or `css=...`), `text=...` (case-insensitive, own text), `role=button[name="Go"]`, `label=Email`, `placeholder=Search` |
 | Locators | `page.locator(sel)` with `.nth(i)`, `.first()`, `.last()` |
-| Actions | `click()` (real mouse event at the element centre), `fill(value)`, `press(key)` (`Enter`, `Tab`, `Escape`, arrows, characters) |
+| Actions | `click()` (real mouse event at the element centre), `hover()`, `fill(value)`, `select_option(value or label)`, `press(key)` (`Enter`, `Tab`, `Escape`, arrows, characters) |
 | Reads | `inner_text()`, `input_value()`, `get_attribute(name)`, `count()`, `is_visible()` |
 | Waiting | Actions wait until the element exists, is visible, is enabled and is not covered by another element, polling every 50 ms. Default timeout 5 s, change with `page.set_default_timeout(d)`. Timeouts say why: "element is not visible", "another element covers the click point". |
+| Events | `page.console_messages()`, `page_errors()` (uncaught exceptions), `network_log()` (url, method, status, mime, failure), `wait_for_console(..)`, `wait_for_response(url_part)`, `clear_logs()` |
+| Steps | every `goto` and locator action is recorded with timing and error: `page.steps()` |
+| Async | `sandwalker::asynch::{Browser, Context, Page, Locator}`: the same API with `.await`, on tokio. Futures are `Send`, so `tokio::spawn` and `tokio::join!` work. |
 | Expectations | `expect_text(s)`, `expect_count(n)`, `wait_for()` retry until they pass or time out |
 
 ## Not done yet
 
-- Async API (everything is blocking right now).
-- Console and network events, multiple pages and contexts.
-- Role and label selectors, `hover`, `select_option`, file upload, frames.
+- File upload, frames, shadow DOM, downloads, dialogs.
 - A test-runner macro, traces, parallel workers.
 - Firefox (WebDriver BiDi).
 
@@ -56,6 +57,6 @@ The integration tests in `tests/phase1.rs` run real Chrome against `data:` pages
 
 1. Phase 0 (done): launch, goto, evaluate, screenshot.
 2. Phase 1 (done): locators, auto-waits, fill, press, tests, CI.
-3. Phase 2: async with tokio, an event stream (console, network), multiple pages and contexts.
+3. Phase 2 (done): shared connection, console and network events, multiple pages and contexts, async API.
 4. Phase 3: test runner (`#[sandwalker::test]`), traces, parallel workers.
 5. Phase 4: Firefox via WebDriver BiDi.

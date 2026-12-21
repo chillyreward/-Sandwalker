@@ -1,8 +1,13 @@
 [package]
 name = "sandwalker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "A small Playwright-style browser driver in Rust (Chrome DevTools Protocol)"
 
 [dependencies]
 serde_json = "1.0.157"
 tungstenite = "0.24"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
