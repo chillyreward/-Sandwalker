@@ -8,7 +8,11 @@ mod conn;
 mod keys;
 mod locator;
 mod probe;
+mod trace;
 pub mod asynch;
+pub mod runner;
+
+pub use sandwalker_macros::test;
 
 pub use conn::{ConsoleMessage, NetworkEntry};
 pub use locator::Locator;
@@ -31,7 +35,11 @@ pub(crate) struct BrowserInner {
 impl Drop for BrowserInner {
     fn drop(&mut self) {
         if let Ok(mut c) = self.child.lock() { let _ = c.kill(); let _ = c.wait(); }
-        let _ = std::fs::remove_dir_all(&self.profile);
+        // Chrome's helper processes can still be writing for a moment, so retry the cleanup briefly.
+        for _ in 0..10 {
+            if std::fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() { break; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -56,7 +64,7 @@ pub struct Page {
     pub(crate) browser: Browser,
     pub(crate) session: String,
     pub(crate) target_id: String,
-    pub(crate) timeout: Duration,
+    pub(crate) timeout_ms: AtomicU64,
     pub(crate) log: Arc<PageLog>,
     pub(crate) steps: Arc<Mutex<Vec<Step>>>,
     pub(crate) started: Instant,
@@ -157,7 +165,7 @@ impl Drop for Page {
 impl Page {
     pub(crate) fn from_parts(browser: Browser, session: String, target_id: String) -> Page {
         let log = browser.inner.conn.register_log(&session);
-        Page { browser, session, target_id, timeout: Duration::from_secs(5), log, steps: Arc::default(), started: Instant::now() }
+        Page { browser, session, target_id, timeout_ms: AtomicU64::new(5000), log, steps: Arc::default(), started: Instant::now() }
     }
 
     pub(crate) fn send(&self, method: &str, params: Value) -> Result<Value> {
@@ -216,8 +224,8 @@ impl Page {
     pub fn content(&self) -> Result<String> { Ok(self.evaluate("document.documentElement.outerHTML")?.as_str().unwrap_or("").to_string()) }
 
     /// Default timeout for auto-waiting actions and expectations (5 s unless changed).
-    pub fn set_default_timeout(&mut self, d: Duration) { self.timeout = d; }
-    pub fn default_timeout(&self) -> Duration { self.timeout }
+    pub fn set_default_timeout(&self, d: Duration) { self.timeout_ms.store(d.as_millis() as u64, Ordering::SeqCst); }
+    pub fn default_timeout(&self) -> Duration { Duration::from_millis(self.timeout_ms.load(Ordering::SeqCst)) }
 
     /// A locator for `selector`: CSS, `css=...`, `text=...`, `role=button[name="Go"]`, `label=...`, `placeholder=...`.
     pub fn locator(&self, selector: &str) -> Locator<'_> { Locator::new(self, selector) }
@@ -268,8 +276,9 @@ impl Page {
         let start = Instant::now();
         loop {
             let last = match check()? { Ok(()) => return Ok(()), Err(why) => why };
-            if start.elapsed() >= self.timeout {
-                return Err(format!("timeout {}ms waiting for {what}: {last}", self.timeout.as_millis()).into());
+            let timeout = self.default_timeout();
+            if start.elapsed() >= timeout {
+                return Err(format!("timeout {}ms waiting for {what}: {last}", timeout.as_millis()).into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }

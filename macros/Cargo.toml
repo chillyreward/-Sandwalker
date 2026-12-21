@@ -1,0 +1,13 @@
+[package]
+name = "sandwalker-macros"
+version = "0.2.0"
+edition = "2024"
+description = "The #[sandwalker::test] attribute"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

@@ -7,6 +7,7 @@ use crate::probe::{self, Probe};
 use crate::{ConsoleMessage, NetworkEntry, Result, Step, keys};
 use serde_json::{Value, json};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A running browser (cheap to clone). Chrome exits when the last clone, page and context are dropped.
@@ -18,8 +19,10 @@ pub struct Context {
     ctx: crate::Context,
 }
 
+/// An async page. Cheap to clone (all clones are the same page), and `Send + Sync`.
+#[derive(Clone)]
 pub struct Page {
-    inner: crate::Page,
+    inner: Arc<crate::Page>,
 }
 
 impl Browser {
@@ -48,7 +51,7 @@ impl Browser {
         let target_id = t["targetId"].as_str().ok_or("no targetId")?.to_string();
         let a = conn.call_async("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None).await?;
         let session = a["sessionId"].as_str().ok_or("no sessionId")?.to_string();
-        let page = Page { inner: crate::Page::from_parts(self.0.clone(), session, target_id) };
+        let page = Page { inner: Arc::new(crate::Page::from_parts(self.0.clone(), session, target_id)) };
         for m in ["Page.enable", "Runtime.enable", "Network.enable"] { page.send(m, json!({})).await?; }
         Ok(page)
     }
@@ -60,6 +63,8 @@ impl Context {
 
 impl Page {
     pub fn blocking(&self) -> &crate::Page { &self.inner }
+
+    pub(crate) fn from_sync(inner: Arc<crate::Page>) -> Page { Page { inner } }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
         self.inner.browser.inner.conn.call_async(method, params, Some(&self.inner.session)).await
@@ -85,8 +90,9 @@ impl Page {
         let start = Instant::now();
         loop {
             let last = match check().await? { Ok(v) => return Ok(v), Err(why) => why };
-            if start.elapsed() >= self.inner.timeout {
-                return Err(format!("timeout {}ms waiting for {what}: {last}", self.inner.timeout.as_millis()).into());
+            let timeout = self.inner.default_timeout();
+            if start.elapsed() >= timeout {
+                return Err(format!("timeout {}ms waiting for {what}: {last}", timeout.as_millis()).into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -125,7 +131,7 @@ impl Page {
         Ok(())
     }
 
-    pub fn set_default_timeout(&mut self, d: Duration) { self.inner.timeout = d; }
+    pub fn set_default_timeout(&self, d: Duration) { self.inner.set_default_timeout(d); }
     pub fn locator(&self, selector: &str) -> Locator<'_> { Locator { page: self, selector: selector.to_string(), nth: 0 } }
 
     pub fn console_messages(&self) -> Vec<ConsoleMessage> { self.inner.console_messages() }

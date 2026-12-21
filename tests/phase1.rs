@@ -17,12 +17,12 @@ fn page_url(html: &str) -> String {
 }
 
 /// Run `f` against a fresh page showing `html`, or skip when there is no Chrome.
-fn with_page(html: &str, f: impl FnOnce(&mut sandwalker::Page) -> Result<()>) -> Result<()> {
+fn with_page(html: &str, f: impl FnOnce(&sandwalker::Page) -> Result<()>) -> Result<()> {
     let Some(exe) = chrome() else { eprintln!("skipped: no Chrome found (set CHROME)"); return Ok(()); };
     let b = Browser::launch(&exe)?;
-    let mut p = b.new_page()?;
+    let p = b.new_page()?;
     p.goto(&page_url(html))?;
-    f(&mut p)
+    f(&p)
 }
 
 #[test]

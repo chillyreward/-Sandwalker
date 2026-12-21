@@ -169,7 +169,7 @@ fn hover_and_select_option() -> Result<()> {
 fn steps_are_recorded_with_errors() -> Result<()> {
     let exe = need_chrome!();
     let b = Browser::launch(&exe)?;
-    let mut p = b.new_page()?;
+    let p = b.new_page()?;
     p.set_default_timeout(Duration::from_millis(200));
     p.goto(&data_url("<button>ok</button>"))?;
     p.locator("button").click()?;

@@ -106,6 +106,8 @@ impl Connection {
         }
     }
 
+    pub(crate) fn is_closed(&self) -> bool { self.closed.load(Ordering::SeqCst) }
+
     pub(crate) fn register_log(&self, session: &str) -> Arc<PageLog> {
         let log = Arc::new(PageLog::default());
         self.logs.lock().unwrap().insert(session.to_string(), log.clone());

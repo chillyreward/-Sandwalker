@@ -192,9 +192,19 @@ dependencies = [
 name = "sandwalker"
 version = "0.2.0"
 dependencies = [
+ "sandwalker-macros",
  "serde_json",
  "tokio",
  "tungstenite",
+]
+
+[[package]]
+name = "sandwalker-macros"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
