@@ -1,9 +1,14 @@
 //! sandwalker: a tiny Playwright-style browser driver in Rust, speaking the Chrome DevTools Protocol.
-//! Phase 0 scope: launch Chrome, open a page, navigate, evaluate JS, read the title, screenshot.
+//! Phase 0: launch Chrome, open a page, navigate, evaluate JS, read the title, screenshot.
+//! Phase 1: locators with auto-waiting actions (click, fill, press, text, visibility), retrying expectations.
+mod keys;
+mod locator;
+pub use locator::Locator;
+
 use serde_json::{json, Value};
-use std::io::Read;
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 
@@ -19,26 +24,30 @@ pub struct Browser {
 pub struct Page<'a> {
     browser: &'a mut Browser,
     session: String,
+    timeout: Duration,
 }
+
+static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 
 impl Browser {
     /// Launch headless Chrome. `exe` is the path to a Chrome/Chromium binary.
+    /// Each launch gets its own profile and an OS-chosen debugging port, so launches can run in parallel.
     pub fn launch(exe: &str) -> Result<Browser> {
-        let port = 9333 + (std::process::id() % 500) as u16;
-        let profile = std::env::temp_dir().join(format!("sandwalker-{}", std::process::id()));
+        let n = LAUNCHES.fetch_add(1, Ordering::SeqCst);
+        let profile = std::env::temp_dir().join(format!("sandwalker-{}-{}", std::process::id(), n));
         let child = Command::new(exe)
-            .args(["--headless=new", "--no-sandbox", "--disable-gpu", &format!("--remote-debugging-port={port}"), &format!("--user-data-dir={}", profile.display()), "about:blank"])
+            .args(["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", &format!("--user-data-dir={}", profile.display()), "about:blank"])
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let ws_url = loop {
-            if let Ok(resp) = ureq::get(&format!("http://127.0.0.1:{port}/json/version")).call() {
-                let mut body = String::new();
-                resp.into_reader().read_to_string(&mut body)?;
-                let v: Value = serde_json::from_str(&body)?;
-                if let Some(u) = v["webSocketDebuggerUrl"].as_str() { break u.to_string(); }
+            if let Ok(txt) = std::fs::read_to_string(profile.join("DevToolsActivePort")) {
+                let mut lines = txt.lines();
+                if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                    break format!("ws://127.0.0.1:{}{}", port.trim(), path.trim());
+                }
             }
             if Instant::now() > deadline { return Err("Chrome did not start in time".into()); }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         };
         let (ws, _) = tungstenite::connect(ws_url)?;
         Ok(Browser { child, ws, next_id: 0, profile })
@@ -66,16 +75,20 @@ impl Browser {
         let t = self.call("Target.createTarget", json!({ "url": "about:blank" }), None)?;
         let a = self.call("Target.attachToTarget", json!({ "targetId": t["targetId"], "flatten": true }), None)?;
         let session = a["sessionId"].as_str().ok_or("no sessionId")?.to_string();
-        let mut p = Page { browser: self, session };
+        let mut p = Page { browser: self, session, timeout: Duration::from_secs(5) };
         p.send("Page.enable", json!({}))?;
         Ok(p)
     }
 
-    pub fn close(mut self) { let _ = self.child.kill(); let _ = self.child.wait(); let _ = std::fs::remove_dir_all(&self.profile); }
+    pub fn close(self) { drop(self); }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); let _ = std::fs::remove_dir_all(&self.profile); }
 }
 
 impl<'a> Page<'a> {
-    fn send(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) fn send(&mut self, method: &str, params: Value) -> Result<Value> {
         let s = self.session.clone();
         self.browser.call(method, params, Some(&s))
     }
@@ -100,14 +113,28 @@ impl<'a> Page<'a> {
 
     pub fn title(&mut self) -> Result<String> { Ok(self.evaluate("document.title")?.as_str().unwrap_or("").to_string()) }
 
-    pub fn click(&mut self, selector: &str) -> Result<()> {
-        let js = format!("(()=>{{const e=document.querySelector({});if(!e)return false;e.click();return true}})()", json!(selector));
-        if self.evaluate(&js)? == json!(true) { Ok(()) } else { Err(format!("no element for {selector}").into()) }
-    }
+    /// Default timeout for auto-waiting actions and expectations (5 s unless changed).
+    pub fn set_default_timeout(&mut self, d: Duration) { self.timeout = d; }
+    pub fn default_timeout(&self) -> Duration { self.timeout }
 
-    pub fn text(&mut self, selector: &str) -> Result<String> {
-        let js = format!("(()=>{{const e=document.querySelector({});return e?e.innerText:null}})()", json!(selector));
-        self.evaluate(&js)?.as_str().map(String::from).ok_or_else(|| format!("no element for {selector}").into())
+    /// A locator for `selector`: plain CSS, `css=...`, or `text=...` (case-insensitive, own text).
+    pub fn locator(&mut self, selector: &str) -> Locator<'_, 'a> { Locator::new(self, selector) }
+
+    /// Wait for an auto-waiting click. Shortcut for `page.locator(sel).click()`.
+    pub fn click(&mut self, selector: &str) -> Result<()> { self.locator(selector).click() }
+    pub fn fill(&mut self, selector: &str, value: &str) -> Result<()> { self.locator(selector).fill(value) }
+    pub fn text(&mut self, selector: &str) -> Result<String> { self.locator(selector).inner_text() }
+
+    /// Retry `check` until it returns `Ok(true)` or the page timeout passes.
+    pub(crate) fn poll<F: FnMut(&mut Self) -> Result<std::result::Result<(), String>>>(&mut self, what: &str, mut check: F) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let last = match check(self)? { Ok(()) => return Ok(()), Err(why) => why };
+            if start.elapsed() >= self.timeout {
+                return Err(format!("timeout {}ms waiting for {what}: {last}", self.timeout.as_millis()).into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn screenshot(&mut self, path: &str) -> Result<()> {

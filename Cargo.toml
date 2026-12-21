@@ -6,4 +6,3 @@ edition = "2024"
 [dependencies]
 serde_json = "1.0.157"
 tungstenite = "0.24"
-ureq = "2"

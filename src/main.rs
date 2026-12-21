@@ -5,13 +5,11 @@ fn main() -> Result<()> {
     let out = args.get(2).map(String::as_str).unwrap_or("shot.png");
     let exe = std::env::var("CHROME").unwrap_or_else(|_| "google-chrome".into());
     let mut b = Browser::launch(&exe)?;
-    {
-        let mut p = b.new_page()?;
-        p.goto(url)?;
-        println!("title: {}", p.title()?);
-        p.screenshot(out)?;
-        println!("saved {out}");
-    }
-    b.close();
+    let mut p = b.new_page()?;
+    p.goto(url)?;
+    println!("title: {}", p.title()?);
+    if p.locator("h1").count()? > 0 { println!("h1: {}", p.locator("h1").inner_text()?); }
+    p.screenshot(out)?;
+    println!("saved {out}");
     Ok(())
 }
